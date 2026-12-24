@@ -1,20 +1,25 @@
-# UP Pharmacy Backend (Node.js + MySQL / TiDB)
+# UP Pharmacy Backend (Node.js + MySQL / TiDB) v1.1
 
-Multi-tenant API for UP FSDA-compliant pharmacy websites.
+Multi-tenant API for pharmacy management SaaS (UP FSDA–oriented public disclosure + internal inventory).
 
-## Features
+## What is new in 1.1
 
-- Super Admin: create / manage all pharmacy websites, users, themes
-- Pharmacy Admin: manage own pharmacy profile, pharmacist, stock, settings
-- Public APIs: load any pharmacy site by slug (for frontend themes)
-- MySQL-compatible → works with **TiDB Cloud** or plain MySQL / MariaDB
+- **Batch inventory**: `medicines` + `medicine_batches` + `stock_transactions` ledger
+- **Expiry / low-stock alerts** APIs
+- **Suppliers** CRUD (foundation for purchase invoices)
+- **Subscription fields** on pharmacies (`trial|active|grace|expired|suspended`)
+- **pharmacy_domains** for custom domain / subdomain resolution
+- **Safer public stock**: configurable which price fields are exposed; no purchase prices
+- **Expanded roles** enum (pharmacist, billing_operator, inventory_manager, purchase_manager, auditor)
+- **Audit log** table
+- Legacy `stock_items` **preserved** for public weekly disclosure and existing admin Stock UI
 
 ## Setup
 
 ```bash
 cd backend
 cp .env.example .env
-# Edit .env with your TiDB / MySQL credentials
+# Edit DB_* and JWT_SECRET
 
 npm install
 npm run migrate
@@ -41,35 +46,60 @@ Demo public site slug: `arogya-medical`
 
 ### Public
 - `GET /api/pharmacies/public` – list active pharmacies
-- `GET /api/pharmacies/public/:slug` – full site data (pharmacy + pharmacists + stock + settings)
+- `GET /api/pharmacies/public/by-domain?host=` – resolve slug from domain
+- `GET /api/pharmacies/public/:slug` – full **public** site data (filtered stock)
 
 ### Super Admin
-- `GET/POST /api/pharmacies` – list / create pharmacy (+ optional admin user)
+- `GET/POST /api/pharmacies` – list / create (supports subscription_* fields, optional domain, admin user)
 - `PUT/DELETE /api/pharmacies/:id`
 - `GET/POST /api/users` – manage users
 - `PATCH /api/users/:id`
 
 ### Pharmacy Admin (or Super)
-- `PUT /api/pharmacies/:pharmacyId` – profile & theme
-- `GET/POST/PUT/DELETE /api/stock/:pharmacyId[/:itemId]`
-- `PUT /api/stock/:pharmacyId/bulk` – weekly stock replace
+- `PUT /api/pharmacies/:pharmacyId` – profile & theme (subscription only for super)
+- `GET/POST/PUT/DELETE /api/stock/:pharmacyId[/:itemId]` – legacy public stock list
+- `PUT /api/stock/:pharmacyId/bulk`
 - `GET/POST/PUT/DELETE /api/pharmacists/:pharmacyId[/:id]`
 - `GET/PUT /api/settings/:pharmacyId`
+
+### Inventory (batch-wise)
+- `GET/POST /api/inventory/:pharmacyId/medicines`
+- `PUT /api/inventory/:pharmacyId/medicines/:id`
+- `GET/POST /api/inventory/:pharmacyId/batches`
+- `GET /api/inventory/:pharmacyId/medicines/:id/sellable-batches` (FEFO)
+- `POST /api/inventory/:pharmacyId/batches/:id/adjust`
+- `GET /api/inventory/:pharmacyId/alerts/expiry`
+- `GET /api/inventory/:pharmacyId/alerts/low-stock`
+- `GET /api/inventory/:pharmacyId/transactions`
+
+### Suppliers
+- `GET/POST /api/suppliers/:pharmacyId`
+- `PUT /api/suppliers/:pharmacyId/:id`
 
 ### Themes
 `classic` | `modern` | `green` | `corporate`
 
-## TiDB connection
+## Tenant isolation
 
-Set in `.env`:
+Every inventory/stock/supplier query filters by `pharmacy_id`. Middleware `pharmacyScope` rejects cross-tenant access for non–super-admin users. Public endpoints never return purchase_price or private staff data.
+
+## Migration safety
+
+`npm run migrate` is idempotent (`CREATE IF NOT EXISTS` + safe ALTERs). Existing `stock_items` rows are not dropped. New batch tables start empty; create medicines/batches from admin Inventory UI (or migrate data later).
+
+## TiDB
 
 ```
 DB_HOST=gateway01....tidbcloud.com
 DB_PORT=4000
-DB_USER=...
-DB_PASSWORD=...
-DB_NAME=up_pharmacy
 DB_SSL=true
 ```
 
-Create the database first in TiDB console, then run `npm run migrate`.
+## Known limitations (roadmap)
+
+- Full POS / sales invoices UI & atomic sale deduction (API hooks for FEFO exist)
+- Complete purchase invoice → auto-batch workflow
+- Schedule H1 register UI
+- Hospital IPD/OPD modules
+- Swagger OpenAPI file
+- Automated concurrent oversell tests

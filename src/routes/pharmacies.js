@@ -13,7 +13,8 @@ router.get('/public', async (req, res) => {
   try {
     const q = (req.query.q || '').trim()
     let sql = `SELECT id, slug, name, premises_address, phone, theme, logo_url
-               FROM pharmacies WHERE is_active = 1`
+               FROM pharmacies WHERE is_active = 1
+               AND subscription_status IN ('trial','active','grace')`
     const params = []
     if (q) {
       sql += ` AND (name LIKE ? OR slug LIKE ? OR premises_address LIKE ?)`
@@ -28,7 +29,40 @@ router.get('/public', async (req, res) => {
   }
 })
 
-/** Public: full pharmacy site data by slug */
+/** Public: resolve by custom domain or subdomain host header */
+router.get('/public/by-domain', async (req, res) => {
+  try {
+    const host = (req.query.host || req.headers.host || '').split(':')[0].toLowerCase()
+    if (!host) return res.status(400).json({ error: 'host required' })
+    const [dom] = await pool.query(
+      `SELECT pharmacy_id FROM pharmacy_domains WHERE domain = ? LIMIT 1`,
+      [host]
+    )
+    if (dom[0]) {
+      const [ph] = await pool.query(
+        `SELECT slug FROM pharmacies WHERE id = ? AND is_active = 1`,
+        [dom[0].pharmacy_id]
+      )
+      if (ph[0]) return res.json({ slug: ph[0].slug })
+    }
+    // Fallback: first label as slug (e.g. arogya.pharmist.in → arogya)
+    const parts = host.split('.')
+    if (parts.length >= 3) {
+      const maybeSlug = parts[0]
+      const [ph] = await pool.query(
+        `SELECT slug FROM pharmacies WHERE slug = ? AND is_active = 1`,
+        [maybeSlug]
+      )
+      if (ph[0]) return res.json({ slug: ph[0].slug })
+    }
+    res.status(404).json({ error: 'No pharmacy for this domain' })
+  } catch (err) {
+    console.error(err)
+    res.status(500).json({ error: 'Domain lookup failed' })
+  }
+})
+
+/** Public: full pharmacy site data by slug – never exposes purchase prices or private fields */
 router.get('/public/:slug', async (req, res) => {
   try {
     const [phRows] = await pool.query(
@@ -40,21 +74,49 @@ router.get('/public/:slug', async (req, res) => {
 
     const [pharmacists] = await pool.query(
       `SELECT id, name, registration_number, qualification, photo_url, is_primary
-       FROM pharmacists WHERE pharmacy_id = ? ORDER BY is_primary DESC, name`,
+       FROM pharmacists WHERE pharmacy_id = ? AND (is_active = 1 OR is_active IS NULL)
+       ORDER BY is_primary DESC, name`,
       [pharmacy.id]
     )
+
+    // Public stock: only active, non-expired, in-stock; respect settings for price fields
+    const [settingsRows] = await pool.query(
+      `SELECT weekly_stock_note, disclosure_text, contact_hours, extra_json,
+              public_show_mrp, public_show_ptr, public_show_ptc, public_show_quantity
+       FROM settings WHERE pharmacy_id = ? LIMIT 1`,
+      [pharmacy.id]
+    )
+    const settings = settingsRows[0] || {}
+
     const [stock] = await pool.query(
       `SELECT id, brand_name AS brandName, generic_name AS genericName, manufacturer,
               pack, strength, batch_no AS batchNo, expiry, quantity, mrp, ptr, ptc,
               in_stock AS inStock
-       FROM stock_items WHERE pharmacy_id = ? ORDER BY sort_order, brand_name`,
+       FROM stock_items
+       WHERE pharmacy_id = ? AND in_stock = 1 AND quantity > 0
+       ORDER BY sort_order, brand_name`,
       [pharmacy.id]
     )
-    const [settings] = await pool.query(
-      `SELECT weekly_stock_note, disclosure_text, contact_hours, extra_json
-       FROM settings WHERE pharmacy_id = ? LIMIT 1`,
-      [pharmacy.id]
-    )
+
+    // Strip private price fields based on settings (default: show MRP only)
+    const publicStock = stock.map((s) => {
+      const item = {
+        id: s.id,
+        brandName: s.brandName,
+        genericName: s.genericName,
+        manufacturer: s.manufacturer,
+        pack: s.pack,
+        strength: s.strength,
+        batchNo: s.batchNo,
+        expiry: s.expiry,
+        inStock: !!s.inStock,
+      }
+      if (settings.public_show_quantity !== 0) item.quantity = s.quantity
+      if (settings.public_show_mrp !== 0 && s.mrp != null) item.mrp = s.mrp
+      if (settings.public_show_ptr === 1 && s.ptr != null) item.ptr = s.ptr
+      if (settings.public_show_ptc === 1 && s.ptc != null) item.ptc = s.ptc
+      return item
+    })
 
     res.json({
       pharmacy: {
@@ -73,14 +135,21 @@ router.get('/public/:slug', async (req, res) => {
         theme: pharmacy.theme,
         logoUrl: pharmacy.logo_url,
         lastUpdated: pharmacy.last_updated,
+        seoTitle: pharmacy.seo_title,
+        seoDescription: pharmacy.seo_description,
       },
       pharmacists,
-      stock,
-      settings: settings[0] || null,
+      stock: publicStock,
+      settings: {
+        weeklyStockNote: settings.weekly_stock_note || null,
+        disclosureText: settings.disclosure_text || null,
+        contactHours: settings.contact_hours || null,
+        extra: settings.extra_json || null,
+      },
     })
   } catch (err) {
     console.error(err)
-    res.status(500).json({ error: 'Failed to load pharmacy' })
+    res.status(500).json({ error: 'Failed to load pharmacy site' })
   }
 })
 
@@ -89,24 +158,40 @@ router.get(
   '/',
   authRequired,
   requireRole('super_admin'),
-  async (req, res) => {
+  async (_req, res) => {
     try {
       const [rows] = await pool.query(
-        `SELECT p.*,
-           (SELECT COUNT(*) FROM stock_items s WHERE s.pharmacy_id = p.id) AS stock_count,
-           (SELECT u.email FROM users u WHERE u.pharmacy_id = p.id AND u.role = 'pharmacy_admin' LIMIT 1) AS admin_email
-         FROM pharmacies p
-         ORDER BY p.created_at DESC`
+        `SELECT * FROM pharmacies ORDER BY created_at DESC`
       )
       res.json({ pharmacies: rows })
     } catch (err) {
-      console.error(err)
       res.status(500).json({ error: 'Failed to list pharmacies' })
     }
   }
 )
 
-/** Super admin: create pharmacy + optional admin user */
+/** Authenticated: get one pharmacy by id */
+router.get(
+  '/id/:pharmacyId',
+  authRequired,
+  requireRole('super_admin', 'pharmacy_admin'),
+  pharmacyScope,
+  async (req, res) => {
+    try {
+      const id = req.params.pharmacyId
+      if (req.user.role === 'pharmacy_admin' && req.user.pharmacy_id !== id) {
+        return res.status(403).json({ error: 'Not allowed' })
+      }
+      const [rows] = await pool.query(`SELECT * FROM pharmacies WHERE id = ?`, [id])
+      if (!rows[0]) return res.status(404).json({ error: 'Not found' })
+      res.json({ pharmacy: rows[0] })
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to fetch pharmacy' })
+    }
+  }
+)
+
+/** Super admin: create pharmacy (+ optional admin user + primary domain) */
 router.post(
   '/',
   authRequired,
@@ -114,99 +199,83 @@ router.post(
   async (req, res) => {
     const conn = await pool.getConnection()
     try {
-      const {
-        name,
-        slug,
-        licence_number,
-        licence_forms,
-        licence_holder,
-        premises_address,
-        phone,
-        email,
-        gstin,
-        is_hospital_pharmacy,
-        theme,
-        admin_email,
-        admin_password,
-        admin_name,
-      } = req.body || {}
-
-      if (!name || !slug) {
+      const b = req.body || {}
+      if (!b.name || !b.slug) {
         return res.status(400).json({ error: 'name and slug are required' })
       }
-      const cleanSlug = String(slug)
+      const slug = String(b.slug)
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, '-')
         .replace(/-+/g, '-')
         .replace(/^-|-$/g, '')
-      if (!cleanSlug) return res.status(400).json({ error: 'Invalid slug' })
-
-      const chosenTheme = THEMES.includes(theme) ? theme : 'classic'
-      const pharmacyId = uuidv4()
-
+      const id = uuidv4()
       await conn.beginTransaction()
-
       await conn.query(
         `INSERT INTO pharmacies
          (id, slug, name, licence_number, licence_forms, licence_holder, premises_address,
-          phone, email, gstin, is_hospital_pharmacy, theme, last_updated, is_active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 1)`,
+          phone, email, gstin, is_hospital_pharmacy, website_url, theme, logo_url, is_active,
+          subscription_status, subscription_plan, subscription_starts_at, subscription_expires_at,
+          grace_days, last_updated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, CURDATE())`,
         [
-          pharmacyId,
-          cleanSlug,
-          name,
-          licence_number || null,
-          licence_forms || null,
-          licence_holder || null,
-          premises_address || null,
-          phone || null,
-          email || null,
-          gstin || null,
-          is_hospital_pharmacy ? 1 : 0,
-          chosenTheme,
+          id,
+          slug,
+          b.name,
+          b.licence_number || b.licenceNumber || null,
+          b.licence_forms || b.licenceForms || null,
+          b.licence_holder || b.licenceHolder || null,
+          b.premises_address || b.premisesAddress || null,
+          b.phone || null,
+          b.email || null,
+          b.gstin || null,
+          b.is_hospital_pharmacy || b.isHospitalPharmacy ? 1 : 0,
+          b.website_url || b.websiteUrl || null,
+          THEMES.includes(b.theme) ? b.theme : 'classic',
+          b.logo_url || b.logoUrl || null,
+          b.subscription_status || 'trial',
+          b.subscription_plan || 'basic',
+          b.subscription_starts_at || null,
+          b.subscription_expires_at || null,
+          b.grace_days != null ? Number(b.grace_days) : 7,
         ]
       )
-
       await conn.query(
         `INSERT INTO settings (id, pharmacy_id, weekly_stock_note, contact_hours)
          VALUES (?, ?, ?, ?)`,
         [
           uuidv4(),
-          pharmacyId,
-          'Stock list updated weekly as per UP FSDA requirements.',
-          'Mon–Sat 9:00 AM – 9:00 PM',
+          id,
+          'Stock list updated weekly as per applicable disclosure requirements.',
+          b.contact_hours || 'Mon–Sat 9:00 AM – 9:00 PM',
         ]
       )
-
+      if (b.domain) {
+        await conn.query(
+          `INSERT INTO pharmacy_domains (id, pharmacy_id, domain, is_primary, is_verified)
+           VALUES (?, ?, ?, 1, 0)`,
+          [uuidv4(), id, String(b.domain).toLowerCase()]
+        )
+      }
       let adminUser = null
-      if (admin_email && admin_password) {
-        const hash = await bcrypt.hash(admin_password, 10)
-        const adminId = uuidv4()
+      if (b.admin_email && b.admin_password) {
+        const userId = uuidv4()
+        const hash = await bcrypt.hash(b.admin_password, 10)
         await conn.query(
           `INSERT INTO users (id, email, password_hash, role, pharmacy_id, name, is_active)
            VALUES (?, ?, ?, 'pharmacy_admin', ?, ?, 1)`,
-          [
-            adminId,
-            admin_email.trim().toLowerCase(),
-            hash,
-            pharmacyId,
-            admin_name || 'Pharmacy Admin',
-          ]
+          [userId, b.admin_email, hash, id, b.admin_name || b.name + ' Admin']
         )
-        adminUser = { id: adminId, email: admin_email.trim().toLowerCase() }
+        adminUser = { id: userId, email: b.admin_email }
       }
-
       await conn.commit()
-      res.status(201).json({
-        pharmacy: { id: pharmacyId, slug: cleanSlug, name, theme: chosenTheme },
-        admin: adminUser,
-      })
+      const [rows] = await pool.query(`SELECT * FROM pharmacies WHERE id = ?`, [id])
+      res.status(201).json({ pharmacy: rows[0], adminUser })
     } catch (err) {
       await conn.rollback()
-      if (err.code === 'ER_DUP_ENTRY') {
-        return res.status(409).json({ error: 'Slug or admin email already exists' })
-      }
       console.error(err)
+      if (err.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({ error: 'Slug or domain already exists' })
+      }
       res.status(500).json({ error: 'Failed to create pharmacy' })
     } finally {
       conn.release()
@@ -214,7 +283,7 @@ router.post(
   }
 )
 
-/** Super admin or pharmacy admin: update pharmacy profile */
+/** Update pharmacy (super or own pharmacy admin) */
 router.put(
   '/:pharmacyId',
   authRequired,
@@ -226,12 +295,13 @@ router.put(
       if (req.user.role === 'pharmacy_admin' && req.user.pharmacy_id !== id) {
         return res.status(403).json({ error: 'Not allowed' })
       }
-
       const fields = [
         'name',
         'licence_number',
         'licence_forms',
         'licence_holder',
+        'licence_issue_date',
+        'licence_valid_until',
         'premises_address',
         'phone',
         'email',
@@ -240,8 +310,20 @@ router.put(
         'website_url',
         'theme',
         'logo_url',
-        'is_active',
+        'seo_title',
+        'seo_description',
       ]
+      // Only super_admin can change activation & subscription
+      if (req.user.role === 'super_admin') {
+        fields.push(
+          'is_active',
+          'subscription_status',
+          'subscription_plan',
+          'subscription_starts_at',
+          'subscription_expires_at',
+          'grace_days'
+        )
+      }
       const updates = []
       const params = []
       for (const f of fields) {
@@ -250,6 +332,7 @@ router.put(
           let val = req.body[f]
           if (f === 'is_hospital_pharmacy' || f === 'is_active') val = val ? 1 : 0
           if (f === 'theme' && !THEMES.includes(val)) val = 'classic'
+          if (f === 'grace_days') val = Number(val)
           params.push(val)
         }
       }
@@ -287,7 +370,7 @@ router.delete(
   requireRole('super_admin'),
   async (req, res) => {
     try {
-      await pool.query(`UPDATE pharmacies SET is_active = 0 WHERE id = ?`, [
+      await pool.query(`UPDATE pharmacies SET is_active = 0, subscription_status = 'suspended' WHERE id = ?`, [
         req.params.pharmacyId,
       ])
       res.json({ ok: true })
@@ -299,24 +382,3 @@ router.delete(
 
 export default router
 export { THEMES }
-
-/** Authenticated: get one pharmacy by id */
-router.get(
-  '/id/:pharmacyId',
-  authRequired,
-  requireRole('super_admin', 'pharmacy_admin'),
-  pharmacyScope,
-  async (req, res) => {
-    try {
-      const id = req.params.pharmacyId
-      if (req.user.role === 'pharmacy_admin' && req.user.pharmacy_id !== id) {
-        return res.status(403).json({ error: 'Not allowed' })
-      }
-      const [rows] = await pool.query(`SELECT * FROM pharmacies WHERE id = ?`, [id])
-      if (!rows[0]) return res.status(404).json({ error: 'Not found' })
-      res.json({ pharmacy: rows[0] })
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to fetch pharmacy' })
-    }
-  }
-)

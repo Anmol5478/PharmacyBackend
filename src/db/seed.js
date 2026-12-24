@@ -50,7 +50,7 @@ async function seed() {
     await conn.query(
       `INSERT IGNORE INTO users (id, email, password_hash, role, pharmacy_id, name, is_active)
        VALUES (?, ?, ?, 'pharmacy_admin', ?, 'Pharmacy Admin', 1)`,
-      [adminId, 'admin@arogya.local', adminHash, pharmacyId]
+      [adminId, 'admin@arogya.com', adminHash, pharmacyId]
     )
 
     // Pharmacist
@@ -106,10 +106,6 @@ async function seed() {
       ]
     )
 
-    console.log('Seed completed.')
-    console.log('Super Admin login:', superEmail, '/', superPass)
-    console.log('Demo Pharmacy Admin:', 'admin@arogya.local', '/', 'Admin@123')
-    console.log('Demo pharmacy slug: arogya-medical')
   } finally {
     conn.release()
     await pool.end()

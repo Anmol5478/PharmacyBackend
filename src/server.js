@@ -10,13 +10,15 @@ import stockRoutes from './routes/stock.js'
 import pharmacistRoutes from './routes/pharmacists.js'
 import settingsRoutes from './routes/settings.js'
 import userRoutes from './routes/users.js'
+import inventoryRoutes from './routes/inventory.js'
+import supplierRoutes from './routes/suppliers.js'
 
 dotenv.config()
 
 const app = express()
 const PORT = process.env.PORT || 4000
 
-const origins = (process.env.CORS_ORIGINS || 'http://localhost:5173')
+const origins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:5174')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean)
@@ -44,7 +46,12 @@ app.use(
 )
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'up-pharmacy-api', time: new Date().toISOString() })
+  res.json({
+    ok: true,
+    service: 'up-pharmacy-api',
+    version: '1.1.0',
+    time: new Date().toISOString(),
+  })
 })
 
 app.use('/api/auth', authRoutes)
@@ -53,6 +60,8 @@ app.use('/api/stock', stockRoutes)
 app.use('/api/pharmacists', pharmacistRoutes)
 app.use('/api/settings', settingsRoutes)
 app.use('/api/users', userRoutes)
+app.use('/api/inventory', inventoryRoutes)
+app.use('/api/suppliers', supplierRoutes)
 
 app.use((err, _req, res, _next) => {
   console.error(err)
