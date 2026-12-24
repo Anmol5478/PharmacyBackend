@@ -346,14 +346,14 @@ router.put(
         'gstin',
         'is_hospital_pharmacy',
         'website_url',
-        'theme',
         'logo_url',
         'seo_title',
         'seo_description',
       ]
-      // Only super_admin can change activation & subscription
+      // Only super_admin can change theme, activation & subscription
       if (req.user.role === 'super_admin') {
         fields.push(
+          'theme',
           'is_active',
           'subscription_status',
           'subscription_plan',
