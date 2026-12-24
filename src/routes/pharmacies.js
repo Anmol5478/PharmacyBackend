@@ -6,15 +6,14 @@ import { authRequired, requireRole, pharmacyScope } from '../middleware/auth.js'
 
 const router = Router()
 
-const THEMES = ['classic', 'modern', 'green', 'corporate']
+const THEMES = ['theme1', 'theme2', 'theme3', 'theme4', 'classic', 'modern', 'green', 'corporate']
 
 /** Public: list active pharmacies (optional search) */
 router.get('/public', async (req, res) => {
   try {
     const q = (req.query.q || '').trim()
     let sql = `SELECT id, slug, name, premises_address, phone, theme, logo_url
-               FROM pharmacies WHERE is_active = 1
-               AND subscription_status IN ('trial','active','grace')`
+               FROM pharmacies WHERE is_active = 1`
     const params = []
     if (q) {
       sql += ` AND (name LIKE ? OR slug LIKE ? OR premises_address LIKE ?)`
@@ -34,20 +33,25 @@ router.get('/public/by-domain', async (req, res) => {
   try {
     const host = (req.query.host || req.headers.host || '').split(':')[0].toLowerCase()
     if (!host) return res.status(400).json({ error: 'host required' })
-    const [dom] = await pool.query(
-      `SELECT pharmacy_id FROM pharmacy_domains WHERE domain = ? LIMIT 1`,
-      [host]
-    )
-    if (dom[0]) {
-      const [ph] = await pool.query(
-        `SELECT slug FROM pharmacies WHERE id = ? AND is_active = 1`,
-        [dom[0].pharmacy_id]
+    // pharmacy_domains table may not exist until migration
+    try {
+      const [dom] = await pool.query(
+        `SELECT pharmacy_id FROM pharmacy_domains WHERE domain = ? LIMIT 1`,
+        [host]
       )
-      if (ph[0]) return res.json({ slug: ph[0].slug })
+      if (dom[0]) {
+        const [ph] = await pool.query(
+          `SELECT slug FROM pharmacies WHERE id = ? AND is_active = 1`,
+          [dom[0].pharmacy_id]
+        )
+        if (ph[0]) return res.json({ slug: ph[0].slug })
+      }
+    } catch (e) {
+      console.warn('pharmacy_domains lookup skipped:', e.message)
     }
     // Fallback: first label as slug (e.g. arogya.pharmist.in → arogya)
     const parts = host.split('.')
-    if (parts.length >= 3) {
+    if (parts.length >= 2) {
       const maybeSlug = parts[0]
       const [ph] = await pool.query(
         `SELECT slug FROM pharmacies WHERE slug = ? AND is_active = 1`,
@@ -58,11 +62,13 @@ router.get('/public/by-domain', async (req, res) => {
     res.status(404).json({ error: 'No pharmacy for this domain' })
   } catch (err) {
     console.error(err)
-    res.status(500).json({ error: 'Domain lookup failed' })
+    res.status(500).json({ error: 'Domain lookup failed', detail: err.message })
   }
 })
 
-/** Public: full pharmacy site data by slug – never exposes purchase prices or private fields */
+/** Public: full pharmacy site data by slug – never exposes purchase prices or private fields.
+ *  Defensive queries so the endpoint works even before the v1.1 migration has been applied.
+ */
 router.get('/public/:slug', async (req, res) => {
   try {
     const [phRows] = await pool.query(
@@ -72,21 +78,48 @@ router.get('/public/:slug', async (req, res) => {
     if (!phRows[0]) return res.status(404).json({ error: 'Pharmacy not found' })
     const pharmacy = phRows[0]
 
-    const [pharmacists] = await pool.query(
-      `SELECT id, name, registration_number, qualification, photo_url, is_primary
-       FROM pharmacists WHERE pharmacy_id = ? AND (is_active = 1 OR is_active IS NULL)
-       ORDER BY is_primary DESC, name`,
-      [pharmacy.id]
-    )
+    // Pharmacists: is_active column may not exist until migration
+    let pharmacists = []
+    try {
+      const [rows] = await pool.query(
+        `SELECT id, name, registration_number, qualification, photo_url, is_primary
+         FROM pharmacists WHERE pharmacy_id = ? AND (is_active = 1 OR is_active IS NULL)
+         ORDER BY is_primary DESC, name`,
+        [pharmacy.id]
+      )
+      pharmacists = rows
+    } catch {
+      const [rows] = await pool.query(
+        `SELECT id, name, registration_number, qualification, photo_url, is_primary
+         FROM pharmacists WHERE pharmacy_id = ? ORDER BY is_primary DESC, name`,
+        [pharmacy.id]
+      )
+      pharmacists = rows
+    }
 
-    // Public stock: only active, non-expired, in-stock; respect settings for price fields
-    const [settingsRows] = await pool.query(
-      `SELECT weekly_stock_note, disclosure_text, contact_hours, extra_json,
-              public_show_mrp, public_show_ptr, public_show_ptc, public_show_quantity
-       FROM settings WHERE pharmacy_id = ? LIMIT 1`,
-      [pharmacy.id]
-    )
-    const settings = settingsRows[0] || {}
+    // Settings: public_show_* columns may not exist until migration
+    let settings = {}
+    try {
+      const [settingsRows] = await pool.query(
+        `SELECT weekly_stock_note, disclosure_text, contact_hours, extra_json,
+                public_show_mrp, public_show_ptr, public_show_ptc, public_show_quantity
+         FROM settings WHERE pharmacy_id = ? LIMIT 1`,
+        [pharmacy.id]
+      )
+      settings = settingsRows[0] || {}
+    } catch {
+      try {
+        const [settingsRows] = await pool.query(
+          `SELECT weekly_stock_note, disclosure_text, contact_hours, extra_json
+           FROM settings WHERE pharmacy_id = ? LIMIT 1`,
+          [pharmacy.id]
+        )
+        settings = settingsRows[0] || {}
+      } catch (e2) {
+        console.warn('settings query failed', e2.message)
+        settings = {}
+      }
+    }
 
     const [stock] = await pool.query(
       `SELECT id, brand_name AS brandName, generic_name AS genericName, manufacturer,
@@ -98,7 +131,12 @@ router.get('/public/:slug', async (req, res) => {
       [pharmacy.id]
     )
 
-    // Strip private price fields based on settings (default: show MRP only)
+    // Default: show quantity + MRP; hide PTR/PTC unless explicitly enabled
+    const showQty = settings.public_show_quantity !== 0
+    const showMrp = settings.public_show_mrp !== 0
+    const showPtr = settings.public_show_ptr === 1
+    const showPtc = settings.public_show_ptc === 1
+
     const publicStock = stock.map((s) => {
       const item = {
         id: s.id,
@@ -111,10 +149,10 @@ router.get('/public/:slug', async (req, res) => {
         expiry: s.expiry,
         inStock: !!s.inStock,
       }
-      if (settings.public_show_quantity !== 0) item.quantity = s.quantity
-      if (settings.public_show_mrp !== 0 && s.mrp != null) item.mrp = s.mrp
-      if (settings.public_show_ptr === 1 && s.ptr != null) item.ptr = s.ptr
-      if (settings.public_show_ptc === 1 && s.ptc != null) item.ptc = s.ptc
+      if (showQty) item.quantity = s.quantity
+      if (showMrp && s.mrp != null) item.mrp = s.mrp
+      if (showPtr && s.ptr != null) item.ptr = s.ptr
+      if (showPtc && s.ptc != null) item.ptc = s.ptc
       return item
     })
 
@@ -135,8 +173,8 @@ router.get('/public/:slug', async (req, res) => {
         theme: pharmacy.theme,
         logoUrl: pharmacy.logo_url,
         lastUpdated: pharmacy.last_updated,
-        seoTitle: pharmacy.seo_title,
-        seoDescription: pharmacy.seo_description,
+        seoTitle: pharmacy.seo_title || null,
+        seoDescription: pharmacy.seo_description || null,
       },
       pharmacists,
       stock: publicStock,
@@ -148,8 +186,8 @@ router.get('/public/:slug', async (req, res) => {
       },
     })
   } catch (err) {
-    console.error(err)
-    res.status(500).json({ error: 'Failed to load pharmacy site' })
+    console.error('GET /pharmacies/public/:slug failed:', err)
+    res.status(500).json({ error: 'Failed to load pharmacy site', detail: err.message })
   }
 })
 
@@ -230,7 +268,7 @@ router.post(
           b.gstin || null,
           b.is_hospital_pharmacy || b.isHospitalPharmacy ? 1 : 0,
           b.website_url || b.websiteUrl || null,
-          THEMES.includes(b.theme) ? b.theme : 'classic',
+          THEMES.includes(b.theme) ? b.theme : 'theme1',
           b.logo_url || b.logoUrl || null,
           b.subscription_status || 'trial',
           b.subscription_plan || 'basic',
@@ -331,7 +369,7 @@ router.put(
           updates.push(`${f} = ?`)
           let val = req.body[f]
           if (f === 'is_hospital_pharmacy' || f === 'is_active') val = val ? 1 : 0
-          if (f === 'theme' && !THEMES.includes(val)) val = 'classic'
+          if (f === 'theme' && !THEMES.includes(val)) val = 'theme1'
           if (f === 'grace_days') val = Number(val)
           params.push(val)
         }
